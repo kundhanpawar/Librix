@@ -104,14 +104,12 @@ export function LibraryProvider({ children }) {
   const remoteEnabled = useRef(isSupabaseConfigured);
   const hasLocalChanges = useRef(false);
   const didStartRemoteLoad = useRef(false);
-  const initialLoadPromise = useRef(Promise.resolve());
 
   useEffect(() => { localStorage.setItem('librix_books', JSON.stringify(books)); }, [books]);
   useEffect(() => { localStorage.setItem('librix_members', JSON.stringify(members)); }, [members]);
   useEffect(() => { localStorage.setItem('librix_records', JSON.stringify(borrowRecords)); }, [borrowRecords]);
 
   const fallbackToLocal = (operation, error) => {
-    if (!remoteEnabled.current) return;
     remoteEnabled.current = false;
     const detail = error instanceof Error ? error.message : error?.message || String(error);
     const message = `Supabase ${operation} failed (${detail}). Continuing with browser localStorage for this session.`;
@@ -124,7 +122,7 @@ export function LibraryProvider({ children }) {
     if (!supabase || didStartRemoteLoad.current) return;
     didStartRemoteLoad.current = true;
 
-    initialLoadPromise.current = (async () => {
+    void (async () => {
       try {
         const [booksResult, membersResult, recordsResult] = await Promise.all([
           supabase.from('books').select('*').order('created_at', { ascending: false }),
@@ -159,12 +157,11 @@ export function LibraryProvider({ children }) {
   }, []);
 
   const persistRemotely = async (operation, request) => {
-    await initialLoadPromise.current;
-    if (!supabase || !remoteEnabled.current) return;
+    if (!supabase) return;
 
     try {
       await request(supabase);
-      setSyncStatus('supabase');
+      if (remoteEnabled.current) setSyncStatus('supabase');
     } catch (error) {
       fallbackToLocal(operation, error);
     }
@@ -271,25 +268,35 @@ export function LibraryProvider({ children }) {
     setBooks((previous) => previous.map((item) => (item.id === bookId ? updatedBook : item)));
     setBorrowRecords((previous) => [record, ...previous]);
     void persistRemotely('book issue', async (client) => {
-      const { data: updatedRows, error: updateError } = await client.from('books')
-        .update({ available_quantity: updatedBook.availableQuantity })
-        .eq('id', bookId)
-        .eq('available_quantity', book.availableQuantity)
-        .select('id');
-      if (updateError) throw updateError;
-      if (!updatedRows?.length) throw new Error(`Book ${bookId} stock changed or was not found in Supabase`);
-
-      const { error: insertError } = await client.from('borrow_records').insert(recordToRow(record));
-      if (insertError) {
-        const { data: rollbackRows, error: rollbackError } = await client.from('books')
-          .update({ available_quantity: book.availableQuantity })
+      const [updateResult, insertResult] = await Promise.all([
+        client.from('books')
+          .update({ available_quantity: updatedBook.availableQuantity })
           .eq('id', bookId)
-          .eq('available_quantity', updatedBook.availableQuantity)
-          .select('id');
-        if (rollbackError || !rollbackRows?.length) {
-          throw new Error(`Borrow record insert failed (${insertError.message}); inventory rollback failed (${rollbackError?.message || 'book stock changed'})`);
+          .eq('available_quantity', book.availableQuantity)
+          .select('id'),
+        client.from('borrow_records').insert(recordToRow(record)),
+      ]);
+      const updateError = updateResult.error
+        || (!updateResult.data?.length ? new Error(`Book ${bookId} stock changed or was not found in Supabase`) : null);
+      const insertError = insertResult.error;
+
+      if (updateError || insertError) {
+        const rollbackErrors = [];
+        if (!updateError) {
+          const { data, error } = await client.from('books')
+            .update({ available_quantity: book.availableQuantity })
+            .eq('id', bookId)
+            .eq('available_quantity', updatedBook.availableQuantity)
+            .select('id');
+          if (error || !data?.length) rollbackErrors.push(error?.message || 'book stock changed');
         }
-        throw insertError;
+        if (!insertError) {
+          const { error } = await client.from('borrow_records').delete().eq('id', record.id);
+          if (error) rollbackErrors.push(error.message);
+        }
+
+        const errors = [updateError?.message, insertError?.message, ...rollbackErrors].filter(Boolean);
+        throw new Error(errors.join('; '));
       }
     });
     return true;
