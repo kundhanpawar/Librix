@@ -1,4 +1,5 @@
-import { createContext, useContext, useState, useEffect } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 
 const LibraryContext = createContext();
 
@@ -22,16 +23,152 @@ const INITIAL_RECORDS = [
   { id: 'BRW-003', bookId: 'BK-104', memberId: 'MEM-003', issueDate: '2026-11-10', dueDate: '2026-11-24', returnDate: null, status: 'Issued' },
 ];
 
+const bookFromRow = (row) => ({
+  id: row.id,
+  title: row.title,
+  author: row.author,
+  isbn: row.isbn,
+  category: row.category,
+  publisher: row.publisher || '',
+  year: row.publication_year ?? new Date().getFullYear(),
+  totalQuantity: row.total_quantity,
+  availableQuantity: row.available_quantity,
+});
+
+const bookToRow = (book) => ({
+  id: book.id,
+  title: book.title,
+  author: book.author,
+  isbn: book.isbn,
+  category: book.category,
+  publisher: book.publisher || null,
+  publication_year: Number(book.year),
+  total_quantity: Number(book.totalQuantity),
+  available_quantity: Number(book.availableQuantity),
+});
+
+const memberFromRow = (row) => ({
+  id: row.id,
+  fullName: row.full_name,
+  email: row.email,
+  phone: row.phone || '',
+  department: row.department || '',
+  registrationDate: row.registration_date,
+});
+
+const memberToRow = (member) => ({
+  id: member.id,
+  full_name: member.fullName,
+  email: member.email,
+  phone: member.phone || null,
+  department: member.department || null,
+  registration_date: member.registrationDate,
+});
+
+const recordFromRow = (row) => ({
+  id: row.id,
+  bookId: row.book_id,
+  memberId: row.member_id,
+  issueDate: row.issue_date,
+  dueDate: row.due_date,
+  returnDate: row.return_date,
+  status: row.status,
+});
+
+const recordToRow = (record) => ({
+  id: record.id,
+  book_id: record.bookId,
+  member_id: record.memberId,
+  issue_date: record.issueDate,
+  due_date: record.dueDate,
+  return_date: record.returnDate,
+  status: record.status,
+});
+
+const createId = (prefix) => {
+  const suffix = globalThis.crypto?.randomUUID?.()
+    || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return `${prefix}-${suffix}`;
+};
+
+const today = () => new Date().toISOString().split('T')[0];
+
 export function LibraryProvider({ children }) {
   const [isAuthenticated, setIsAuthenticated] = useState(() => localStorage.getItem('librix_auth') === 'true');
   const [books, setBooks] = useState(() => JSON.parse(localStorage.getItem('librix_books')) || INITIAL_BOOKS);
   const [members, setMembers] = useState(() => JSON.parse(localStorage.getItem('librix_members')) || INITIAL_MEMBERS);
   const [borrowRecords, setBorrowRecords] = useState(() => JSON.parse(localStorage.getItem('librix_records')) || INITIAL_RECORDS);
-  const [fineRate, setFineRate] = useState(5); // ₹5 per overdue day
+  const [fineRate, setFineRate] = useState(5);
+  const [syncError, setSyncError] = useState('');
+  const [syncStatus, setSyncStatus] = useState(isSupabaseConfigured ? 'connecting' : 'local');
+  const remoteEnabled = useRef(isSupabaseConfigured);
+  const hasLocalChanges = useRef(false);
+  const didStartRemoteLoad = useRef(false);
+  const initialLoadPromise = useRef(Promise.resolve());
 
   useEffect(() => { localStorage.setItem('librix_books', JSON.stringify(books)); }, [books]);
   useEffect(() => { localStorage.setItem('librix_members', JSON.stringify(members)); }, [members]);
   useEffect(() => { localStorage.setItem('librix_records', JSON.stringify(borrowRecords)); }, [borrowRecords]);
+
+  const fallbackToLocal = (operation, error) => {
+    if (!remoteEnabled.current) return;
+    remoteEnabled.current = false;
+    const detail = error instanceof Error ? error.message : error?.message || String(error);
+    const message = `Supabase ${operation} failed (${detail}). Continuing with browser localStorage for this session.`;
+    console.error(message, error);
+    setSyncStatus('local');
+    setSyncError(message);
+  };
+
+  useEffect(() => {
+    if (!supabase || didStartRemoteLoad.current) return;
+    didStartRemoteLoad.current = true;
+
+    initialLoadPromise.current = (async () => {
+      try {
+        const [booksResult, membersResult, recordsResult] = await Promise.all([
+          supabase.from('books').select('*').order('created_at', { ascending: false }),
+          supabase.from('members').select('*').order('registration_date', { ascending: false }),
+          supabase.from('borrow_records').select('*').order('issue_date', { ascending: false }),
+        ]);
+        const failedTables = [
+          ['books', booksResult.error],
+          ['members', membersResult.error],
+          ['borrow_records', recordsResult.error],
+        ].filter(([, error]) => error);
+
+        if (failedTables.length) {
+          const details = failedTables.map(([table, error]) => `${table}: ${error.message}`).join('; ');
+          fallbackToLocal('initial data load', new Error(details));
+          return;
+        }
+
+        if (hasLocalChanges.current) {
+          fallbackToLocal('initial data load', new Error('Local edits occurred before the remote data load completed'));
+          return;
+        }
+
+        setBooks(booksResult.data.map(bookFromRow));
+        setMembers(membersResult.data.map(memberFromRow));
+        setBorrowRecords(recordsResult.data.map(recordFromRow));
+        setSyncStatus('supabase');
+      } catch (error) {
+        fallbackToLocal('initial data load', error);
+      }
+    })();
+  }, []);
+
+  const persistRemotely = async (operation, request) => {
+    await initialLoadPromise.current;
+    if (!supabase || !remoteEnabled.current) return;
+
+    try {
+      await request(supabase);
+      setSyncStatus('supabase');
+    } catch (error) {
+      fallbackToLocal(operation, error);
+    }
+  };
 
   const login = (email, password) => {
     if (email === 'admin@librix.edu' && password === 'librix123') {
@@ -47,32 +184,160 @@ export function LibraryProvider({ children }) {
     localStorage.removeItem('librix_auth');
   };
 
-  // Book CRUD
-  const addBook = (book) => setBooks((prev) => [{ ...book, id: `BK-${Date.now().toString().slice(-4)}` }, ...prev]);
-  const updateBook = (updated) => setBooks((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
-  const deleteBook = (id) => setBooks((prev) => prev.filter((b) => b.id !== id));
+  const addBook = (book) => {
+    const newBook = { ...book, id: createId('BK') };
+    hasLocalChanges.current = true;
+    setBooks((previous) => [newBook, ...previous]);
+    void persistRemotely('book insert', async (client) => {
+      const { error } = await client.from('books').insert(bookToRow(newBook));
+      if (error) throw error;
+    });
+  };
 
-  // Member CRUD
-  const addMember = (member) => setMembers((prev) => [{ ...member, id: `MEM-${Date.now().toString().slice(-4)}`, registrationDate: new Date().toISOString().split('T')[0] }, ...prev]);
-  const updateMember = (updated) => setMembers((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
-  const deleteMember = (id) => setMembers((prev) => prev.filter((m) => m.id !== id));
+  const updateBook = (updatedBook) => {
+    hasLocalChanges.current = true;
+    setBooks((previous) => previous.map((book) => (book.id === updatedBook.id ? updatedBook : book)));
+    void persistRemotely('book update', async (client) => {
+      const { data, error } = await client.from('books')
+        .update(bookToRow(updatedBook))
+        .eq('id', updatedBook.id)
+        .select('id');
+      if (error) throw error;
+      if (!data?.length) throw new Error(`Book ${updatedBook.id} was not found in Supabase`);
+    });
+  };
 
-  // Issue & Return
+  const deleteBook = (id) => {
+    hasLocalChanges.current = true;
+    setBooks((previous) => previous.filter((book) => book.id !== id));
+    setBorrowRecords((previous) => previous.filter((record) => record.bookId !== id));
+    void persistRemotely('book deletion', async (client) => {
+      const { data, error } = await client.from('books').delete().eq('id', id).select('id');
+      if (error) throw error;
+      if (!data?.length) throw new Error(`Book ${id} was not found in Supabase`);
+    });
+  };
+
+  const addMember = (member) => {
+    const newMember = { ...member, id: createId('MEM'), registrationDate: today() };
+    hasLocalChanges.current = true;
+    setMembers((previous) => [newMember, ...previous]);
+    void persistRemotely('member insert', async (client) => {
+      const { error } = await client.from('members').insert(memberToRow(newMember));
+      if (error) throw error;
+    });
+  };
+
+  const updateMember = (updatedMember) => {
+    hasLocalChanges.current = true;
+    setMembers((previous) => previous.map((member) => (member.id === updatedMember.id ? updatedMember : member)));
+    void persistRemotely('member update', async (client) => {
+      const { data, error } = await client.from('members')
+        .update(memberToRow(updatedMember))
+        .eq('id', updatedMember.id)
+        .select('id');
+      if (error) throw error;
+      if (!data?.length) throw new Error(`Member ${updatedMember.id} was not found in Supabase`);
+    });
+  };
+
+  const deleteMember = (id) => {
+    hasLocalChanges.current = true;
+    setMembers((previous) => previous.filter((member) => member.id !== id));
+    setBorrowRecords((previous) => previous.filter((record) => record.memberId !== id));
+    void persistRemotely('member deletion', async (client) => {
+      const { data, error } = await client.from('members').delete().eq('id', id).select('id');
+      if (error) throw error;
+      if (!data?.length) throw new Error(`Member ${id} was not found in Supabase`);
+    });
+  };
+
   const issueBook = ({ bookId, memberId, issueDate, dueDate }) => {
-    const book = books.find((b) => b.id === bookId);
+    const book = books.find((item) => item.id === bookId);
     if (!book || book.availableQuantity <= 0) return false;
 
-    setBooks((prev) => prev.map((b) => (b.id === bookId ? { ...b, availableQuantity: b.availableQuantity - 1 } : b)));
-    setBorrowRecords((prev) => [{ id: `BRW-${Date.now().toString().slice(-4)}`, bookId, memberId, issueDate, dueDate, returnDate: null, status: 'Issued' }, ...prev]);
+    const updatedBook = { ...book, availableQuantity: book.availableQuantity - 1 };
+    const record = {
+      id: createId('BRW'),
+      bookId,
+      memberId,
+      issueDate,
+      dueDate,
+      returnDate: null,
+      status: 'Issued',
+    };
+
+    hasLocalChanges.current = true;
+    setBooks((previous) => previous.map((item) => (item.id === bookId ? updatedBook : item)));
+    setBorrowRecords((previous) => [record, ...previous]);
+    void persistRemotely('book issue', async (client) => {
+      const { data: updatedRows, error: updateError } = await client.from('books')
+        .update({ available_quantity: updatedBook.availableQuantity })
+        .eq('id', bookId)
+        .eq('available_quantity', book.availableQuantity)
+        .select('id');
+      if (updateError) throw updateError;
+      if (!updatedRows?.length) throw new Error(`Book ${bookId} stock changed or was not found in Supabase`);
+
+      const { error: insertError } = await client.from('borrow_records').insert(recordToRow(record));
+      if (insertError) {
+        const { data: rollbackRows, error: rollbackError } = await client.from('books')
+          .update({ available_quantity: book.availableQuantity })
+          .eq('id', bookId)
+          .eq('available_quantity', updatedBook.availableQuantity)
+          .select('id');
+        if (rollbackError || !rollbackRows?.length) {
+          throw new Error(`Borrow record insert failed (${insertError.message}); inventory rollback failed (${rollbackError?.message || 'book stock changed'})`);
+        }
+        throw insertError;
+      }
+    });
     return true;
   };
 
   const returnBook = (recordId) => {
-    const record = borrowRecords.find((r) => r.id === recordId);
+    const record = borrowRecords.find((item) => item.id === recordId);
     if (!record || record.status === 'Returned') return;
 
-    setBorrowRecords((prev) => prev.map((r) => (r.id === recordId ? { ...r, status: 'Returned', returnDate: new Date().toISOString().split('T')[0] } : r)));
-    setBooks((prev) => prev.map((b) => (b.id === record.bookId ? { ...b, availableQuantity: Math.min(b.totalQuantity, b.availableQuantity + 1) } : b)));
+    const book = books.find((item) => item.id === record.bookId);
+    const updatedBook = book
+      ? { ...book, availableQuantity: Math.min(book.totalQuantity, book.availableQuantity + 1) }
+      : null;
+    const returnDate = today();
+    const updatedRecord = { ...record, status: 'Returned', returnDate };
+
+    hasLocalChanges.current = true;
+    setBorrowRecords((previous) => previous.map((item) => (item.id === recordId ? updatedRecord : item)));
+    if (updatedBook) {
+      setBooks((previous) => previous.map((item) => (item.id === book.id ? updatedBook : item)));
+    }
+
+    void persistRemotely('book return', async (client) => {
+      const { data: returnedRows, error: returnError } = await client.from('borrow_records')
+        .update({ status: 'Returned', return_date: returnDate })
+        .eq('id', recordId)
+        .eq('status', 'Issued')
+        .select('id');
+      if (returnError) throw returnError;
+      if (!returnedRows?.length) throw new Error(`Borrow record ${recordId} was not found or is already returned in Supabase`);
+      if (!updatedBook) return;
+
+      const { data: updatedRows, error: updateError } = await client.from('books')
+        .update({ available_quantity: updatedBook.availableQuantity })
+        .eq('id', book.id)
+        .eq('available_quantity', book.availableQuantity)
+        .select('id');
+      if (updateError || !updatedRows?.length) {
+        const rollback = await client.from('borrow_records')
+          .update({ status: 'Issued', return_date: null })
+          .eq('id', recordId)
+          .eq('status', 'Returned');
+        if (rollback.error) {
+          throw new Error(`Inventory update failed (${updateError?.message || 'book stock changed'}); return rollback failed (${rollback.error.message})`);
+        }
+        throw updateError || new Error(`Book ${book.id} stock changed or was not found in Supabase`);
+      }
+    });
   };
 
   return (
@@ -82,6 +347,7 @@ export function LibraryProvider({ children }) {
       members, addMember, updateMember, deleteMember,
       borrowRecords, issueBook, returnBook,
       fineRate, setFineRate,
+      syncError, syncStatus,
     }}>
       {children}
     </LibraryContext.Provider>

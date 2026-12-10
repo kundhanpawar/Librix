@@ -14,3 +14,9 @@ The React Compiler is not enabled on this template because of its impact on dev 
 ## Expanding the Oxlint configuration
 
 If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+
+## Supabase data
+
+Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` in `.env`, then apply `supabase/schema.sql` to the project. The app loads and writes `books`, `members`, and `borrow_records` using the column names in that schema.
+
+If Supabase is not configured or any data request fails, the app continues with browser `localStorage` and displays the synchronization error after login. A reload retries Supabase. Configure table grants and row-level security for the intended user roles before enabling remote writes; the demo login is client-side and is not Supabase authentication. Never use a Supabase `service_role` key in this Vite client.

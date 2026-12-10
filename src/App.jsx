@@ -11,7 +11,7 @@ import Overdue from './pages/Overdue';
 import Reports from './pages/Reports';
 
 function AppRoutes() {
-  const { isAuthenticated } = useLibrary();
+  const { isAuthenticated, syncError } = useLibrary();
 
   if (!isAuthenticated) {
     return <Login />;
@@ -21,6 +21,14 @@ function AppRoutes() {
     <div className="flex min-h-screen bg-slate-50">
       <Sidebar />
       <main className="flex-1 overflow-y-auto">
+        {syncError && (
+          <div
+            role="alert"
+            className="mx-6 mt-6 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900"
+          >
+            {syncError}
+          </div>
+        )}
         <Routes>
           <Route path="/" element={<Dashboard />} />
           <Route path="/books" element={<Books />} />
